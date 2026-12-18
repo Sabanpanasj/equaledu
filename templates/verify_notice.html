@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Verify Your Email{% endblock %}
+{% block content %}
+<div class="auth-card">
+    <div class="error-code">📧</div>
+    <h1>Verify your email</h1>
+    <p class="auth-sub">
+        We sent a verification link to <strong>{{ current_user.email }}</strong>.
+        Open it to unlock the Quiz, Myth vs Fact and Stories. The link is valid for 24 hours.
+    </p>
+    <p class="hint">Can't find it? Check your spam folder, or request a new one.</p>
+
+    <form action="/resend-verification" method="POST" class="auth-form" style="margin-top:1rem;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-primary full">Resend verification email</button>
+    </form>
+
+    <p class="auth-switch">
+        Wrong address? <a href="/profile/edit">Change your email</a>
+    </p>
+</div>
+{% endblock %}

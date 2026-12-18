@@ -4,20 +4,56 @@
 
 <div class="profile-header">
     <div class="profile-avatar-wrap">
-        <img src="{{ current_user.avatar_url }}"
-             alt="{{ current_user.username }}"
-             class="profile-avatar"
-             onerror="this.onerror=null; this.src='/static/uploads/default.svg';">
+        <img src="{{ current_user.avatar_url }}" alt="{{ current_user.username }}" class="profile-avatar"
+             data-fallback="/static/uploads/default.svg">
     </div>
-
     <div class="profile-info">
         <h1>👤 {{ current_user.username }}</h1>
         <p class="auth-sub" style="text-align:left; margin-bottom:1rem;">
-             •
             Joined {{ current_user.created_at.strftime('%b %d, %Y') }}
+            {% if current_user.email_verified %}• ✅ Email verified{% else %}• ⚠️ Email not verified{% endif %}
         </p>
+        <div class="profile-actions">
+            <a href="/profile/edit" class="btn btn-ghost">✏️ Edit Profile</a>
+            <a href="/leaderboard" class="btn btn-ghost">🏆 Leaderboard</a>
+            {% if completed_all %}<a href="/certificate" class="btn btn-primary">🎓 Certificate</a>{% endif %}
+        </div>
     </div>
 </div>
+
+<h2>Your Progress</h2>
+<div class="progress-grid">
+    {% for a in activities %}
+    <div class="progress-card">
+        <div class="progress-title">{{ labels[a] }}</div>
+        {% if a in best %}
+        <div class="progress-bar"><div class="progress-fill" style="width: {{ best[a] }}%"></div></div>
+        <div class="progress-meta">Best: <strong>{{ best[a] }}%</strong> • {{ attempts[a] }} attempt{{ '' if attempts[a] == 1 else 's' }}</div>
+        {% else %}
+        <div class="progress-bar"><div class="progress-fill" style="width: 0%"></div></div>
+        <div class="progress-meta">Not tried yet</div>
+        {% endif %}
+    </div>
+    {% endfor %}
+</div>
+
+<h2>Badges</h2>
+{% if badges %}
+<div class="badge-grid">
+    {% for icon, name, desc in badges %}
+    <div class="badge-card" title="{{ desc }}">
+        <div class="badge-icon">{{ icon }}</div>
+        <strong>{{ name }}</strong>
+        <small>{{ desc }}</small>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<p>Complete an activity to earn your first badge!</p>
+{% endif %}
+{% if not completed_all %}
+<p class="hint" style="margin-top:.6rem;">Finish all three activities to unlock your certificate of completion.</p>
+{% endif %}
 
 <h2>Your Activity History</h2>
 {% if scores %}
@@ -28,13 +64,7 @@
         <tbody>
             {% for s in scores %}
             <tr>
-                <td>
-                    {% if s.activity == "quiz" %}📝 Quiz
-                    {% elif s.activity == "myth_fact" %}💡 Myth vs Fact
-                    {% elif s.activity == "stories" %}🎭 Stories
-                    {% else %}{{ s.activity }}
-                    {% endif %}
-                </td>
+                <td>{{ labels.get(s.activity, s.activity) }}</td>
                 <td>{{ s.score }} / {{ s.total }}</td>
                 <td>
                     <span class="badge {% if s.percent >= 80 %}good{% elif s.percent >= 50 %}ok{% else %}low{% endif %}">

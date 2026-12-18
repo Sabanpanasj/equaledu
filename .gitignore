@@ -1,0 +1,21 @@
+# Secrets and local data — NEVER commit these
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite3
+instance/
+*.pem
+*.key
+.dev.vars
+secrets/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Old uploaded avatars (avatars now live in the database; keep only default.svg)
+static/uploads/*
+!static/uploads/default.svg

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Admin{% endblock %}
+{% block content %}
+<h1>🛠️ Admin Dashboard</h1>
+
+<div class="progress-grid">
+    <div class="progress-card"><div class="progress-title">Registered users</div><div class="stat-num">{{ stats.users }}</div></div>
+    <div class="progress-card"><div class="progress-title">Verified emails</div><div class="stat-num">{{ stats.verified }}</div></div>
+    <div class="progress-card"><div class="progress-title">New this week</div><div class="stat-num">{{ stats.new_week }}</div></div>
+    <div class="progress-card"><div class="progress-title">Activity attempts</div><div class="stat-num">{{ stats.attempts }}</div></div>
+</div>
+
+<h2>Activity results</h2>
+<table class="scores-table">
+    <thead><tr><th>Activity</th><th>Attempts</th><th>Average score</th></tr></thead>
+    <tbody>
+        {% for a in per_activity %}
+        <tr><td>{{ a.label }}</td><td>{{ a.attempts }}</td><td>{% if a.avg is not none %}{{ a.avg }}%{% else %}—{% endif %}</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
+
+<h2>Newest members</h2>
+<table class="scores-table">
+    <thead><tr><th>Username</th><th>Email</th><th>Verified</th><th>Joined</th></tr></thead>
+    <tbody>
+        {% for u in recent %}
+        <tr><td>{{ u.username }}</td><td>{{ u.email }}</td><td>{{ '✅' if u.email_verified else '—' }}</td>
+            <td>{{ u.created_at.strftime('%b %d, %Y') }}</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endblock %}

@@ -8,13 +8,13 @@
 
 <div id="mf-container">
     {% for item in items %}
-    <div class="mf-item" data-answer="{{ item.answer }}" data-explain="{{ item.explain }}">
+    <div class="mf-item" data-id="{{ item.id }}">
         <p class="mf-statement">"{{ item.statement }}"</p>
         <div class="mf-buttons">
             <button class="btn btn-primary myth-btn">Myth</button>
             <button class="btn btn-ghost fact-btn">Fact</button>
         </div>
-        <div class="mf-feedback"></div>
+        <div class="mf-feedback" role="status" aria-live="polite"></div>
     </div>
     {% endfor %}
 </div>

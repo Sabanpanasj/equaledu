@@ -1,35 +1,116 @@
-from flask import (Flask, render_template, request, jsonify,
-                   redirect, url_for, flash)
-from flask_login import (LoginManager, login_user, logout_user,
-                         login_required, current_user)
-from werkzeug.security import generate_password_hash, check_password_hash
-from models import db, User, Score
-from PIL import Image  # optional — see save_avatar()
+import hashlib
+import os
 import random
 import re
-import os
+import sys
 import uuid
+from datetime import timedelta
+from functools import wraps
+from urllib.parse import urlparse
+
+from flask import (Flask, render_template, request, jsonify, redirect,
+                   url_for, flash, session, abort, Response)
+from flask_limiter import Limiter
+from flask_login import (LoginManager, login_user, logout_user,
+                         login_required, current_user)
+from flask_wtf.csrf import CSRFProtect, CSRFError
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+from sqlalchemy import func, cast, Float
+from sqlalchemy.engine import URL
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import generate_password_hash, check_password_hash
+
+from data import QUIZ_QUESTIONS, MYTH_FACTS, STORIES, STORY_POINTS
+from emailer import send_email
+from images import process_avatar
+from models import db, User, Score, utcnow
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = "change-this-secret-key-in-production"
-app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///users.db"
+
+# ---------- Config (every secret comes from the environment, never from code) ----------
+IS_HTTPS = os.environ.get("HTTPS") == "1"
+PRODUCTION = IS_HTTPS or os.environ.get("APP_ENV") == "production"
+
+WEAK_KEYS = {"", "change-me", "dev-only-insecure-key", "change-this-secret-key-in-production"}
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
+if SECRET_KEY in WEAK_KEYS or len(SECRET_KEY) < 32:
+    if PRODUCTION:
+        sys.exit("FATAL: set SECRET_KEY to a random value of at least 32 characters "
+                 "(python -c \"import secrets; print(secrets.token_hex(32))\").")
+    print("WARNING: using an insecure development SECRET_KEY. Never deploy like this.")
+    SECRET_KEY = SECRET_KEY if len(SECRET_KEY) >= 8 and SECRET_KEY not in WEAK_KEYS else "dev-only-insecure-key"
+app.config["SECRET_KEY"] = SECRET_KEY
+
+
+def database_config():
+    """Turso (libSQL) when TURSO_* are set, otherwise a local SQLite file for development."""
+    turso_url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    if turso_url:
+        token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+        if not token:
+            sys.exit("FATAL: TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL is set.")
+        host = re.sub(r"^(libsql|https|wss)://", "", turso_url).strip("/")
+        # The URL object keeps the token out of any string we might log.
+        url = URL.create("sqlite+libsql", host=host, query={"secure": "true", "authToken": token})
+        return url, {"pool_pre_ping": True, "pool_recycle": 240}
+    return os.environ.get("DATABASE_URL", "sqlite:///users.db"), {}
+
+
+_db_uri, _db_opts = database_config()
+app.config["SQLALCHEMY_DATABASE_URI"] = _db_uri
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = _db_opts
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
-# ---------- Upload config ----------
+IS_HTTPS = os.environ.get("HTTPS") == "1"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = IS_HTTPS
+if IS_HTTPS:  # __Host- cookies can only be set by this exact host over HTTPS
+    app.config["SESSION_COOKIE_NAME"] = "__Host-session"
+    app.config["REMEMBER_COOKIE_NAME"] = "__Host-remember"
+app.config["REMEMBER_COOKIE_HTTPONLY"] = True
+app.config["REMEMBER_COOKIE_SAMESITE"] = "Lax"
+app.config["REMEMBER_COOKIE_SECURE"] = IS_HTTPS
+app.config["REMEMBER_COOKIE_DURATION"] = timedelta(days=14)
+app.config["WTF_CSRF_TIME_LIMIT"] = None  # token lasts as long as the session
+
+# Behind Cloudflare Tunnel / a reverse proxy, trust X-Forwarded-* headers.
+TRUST_PROXY = os.environ.get("TRUST_PROXY") == "1"
+if TRUST_PROXY:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")  # e.g. https://equaledu.example.com
+
 UPLOAD_FOLDER = os.path.join(app.root_path, "static", "uploads")
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 MAX_AVATAR_SIZE = 2 * 1024 * 1024  # 2 MB
-
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = MAX_AVATAR_SIZE
-
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+VERIFY_MAX_AGE = 60 * 60 * 24   # verification links last 24 hours
+RESET_MAX_AGE = 60 * 60         # password reset links last 1 hour
+RESEND_COOLDOWN = 60            # seconds between verification emails
 
 # ---------- Extensions ----------
 db.init_app(app)
+csrf = CSRFProtect(app)
+
+
+def client_ip():
+    """Real visitor IP. Only trust Cloudflare's header when explicitly enabled."""
+    if os.environ.get("TRUST_CLOUDFLARE") == "1":
+        ip = request.headers.get("CF-Connecting-IP")
+        if ip:
+            return ip
+    return request.remote_addr or "unknown"
+
+
+limiter = Limiter(key_func=client_ip, app=app, default_limits=[], storage_uri="memory://")
 
 login_manager = LoginManager()
 login_manager.init_app(app)
+login_manager.session_protection = "strong"
 login_manager.login_view = "login"
 login_manager.login_message = "Please log in to access this page."
 login_manager.login_message_category = "warning"
@@ -37,247 +118,164 @@ login_manager.login_message_category = "warning"
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return db.session.get(User, int(user_id))
 
 
-# ============================================================
-# DATA
-# ============================================================
-QUIZ_QUESTIONS = [
-    {"q": "What is the difference between sex and gender?",
-     "options": ["They mean the same thing",
-                 "Sex is biological; gender is socially constructed",
-                 "Gender is biological; sex is social",
-                 "Neither has any meaning"],
-     "answer": 1,
-     "explain": "Sex refers to biological characteristics, while gender refers to social and cultural roles, behaviors, and identities."},
-    {"q": "Which of these is an example of a gender stereotype?",
-     "options": ["Anyone can learn math", "Boys are naturally better at sports than girls",
-                 "People have different hobbies", "Everyone deserves respect"],
-     "answer": 1,
-     "explain": "Stereotypes assume all members of a gender share the same traits — this is an overgeneralization and not accurate."},
-    {"q": "Gender identity refers to:",
-     "options": ["Who you are attracted to", "How you dress",
-                 "A person's internal sense of their own gender", "Biological chromosomes"],
-     "answer": 2,
-     "explain": "Gender identity is an internal, personal sense of being male, female, both, neither, or another gender."},
-    {"q": "Gender expression is:",
-     "options": ["The same as sexual orientation", "How a person outwardly presents their gender",
-                 "Always binary", "Determined by biology"],
-     "answer": 1,
-     "explain": "Gender expression includes clothing, hairstyle, voice, and behavior — how someone presents gender outwardly."},
-    {"q": "Which is TRUE about gender roles?",
-     "options": ["They are fixed by biology", "They are the same in every culture",
-                 "They change over time and across cultures", "They never affect anyone"],
-     "answer": 2,
-     "explain": "Gender roles vary across cultures and history. What was 'normal' decades ago may not be today."},
-    {"q": "Sexual orientation describes:",
-     "options": ["A person's gender identity", "A pattern of emotional, romantic, or sexual attraction",
-                 "How someone dresses", "Biological sex only"],
-     "answer": 1,
-     "explain": "Sexual orientation is about attraction — separate from gender identity and gender expression."},
-    {"q": "Gender discrimination means:",
-     "options": ["Treating someone differently based on their gender", "Celebrating diversity",
-                 "Equal pay for equal work", "Respecting pronouns"],
-     "answer": 0,
-     "explain": "Gender discrimination is unfair treatment based on gender, often affecting jobs, pay, and opportunities."},
-    {"q": "Media often reinforces gender stereotypes by:",
-     "options": ["Showing diverse characters", "Portraying women as emotional and men as strong",
-                 "Ignoring gender entirely", "Promoting equality"],
-     "answer": 1,
-     "explain": "Media frequently repeats limited portrayals, which shapes how people view gender."},
-    {"q": "What does gender equality mean?",
-     "options": ["Men and women are identical",
-                 "Equal rights, responsibilities, and opportunities regardless of gender",
-                 "One gender is better", "Only about workplace rules"],
-     "answer": 1,
-     "explain": "Equality is about equal rights and opportunities — not making everyone the same."},
-    {"q": "Which is a gender-based harassment example?",
-     "options": ["Giving feedback at work", "Making unwanted sexual comments",
-                 "Assigning group work", "Asking for help"],
-     "answer": 1,
-     "explain": "Unwanted sexual comments, advances, or hostile behavior based on gender qualifies as harassment."}
-]
+@login_manager.unauthorized_handler
+def unauthorized():
+    if request.path.startswith("/api/"):
+        return jsonify(error="login_required"), 401
+    flash(login_manager.login_message, "warning")
+    return redirect(url_for("login", next=request.path))
 
-MYTH_FACTS = [
-    {"statement": "Girls are naturally worse at math than boys.", "answer": "myth",
-     "explain": "Research shows no inherent gender difference in math ability. Performance gaps come from social expectations and access."},
-    {"statement": "Men can be nurturing and caring parents.", "answer": "fact",
-     "explain": "Parenting ability is not tied to gender. Many fathers and male caregivers are deeply nurturing."},
-    {"statement": "Boys shouldn't cry or show emotion.", "answer": "myth",
-     "explain": "All humans experience emotions. Discouraging boys from expressing feelings harms their mental health."},
-    {"statement": "Gender roles vary across cultures.", "answer": "fact",
-     "explain": "What is considered 'masculine' or 'feminine' differs between cultures and time periods."},
-    {"statement": "Women can be scientists and engineers.", "answer": "fact",
-     "explain": "Many women excel in STEM. Historically, women were excluded — not naturally incapable."},
-    {"statement": "Only girls should do household chores.", "answer": "myth",
-     "explain": "Chores are life skills for everyone. Assigning them by gender reinforces stereotypes."},
-    {"statement": "Sexual orientation is a choice.", "answer": "myth",
-     "explain": "Scientific consensus holds that sexual orientation is not a choice and is not something to be 'fixed'."},
-    {"statement": "People of all genders can be leaders.", "answer": "fact",
-     "explain": "Leadership depends on skills, values, and experience — not gender."}
-]
 
-STORIES = [
-    # 1
-    {"id": 1, "category": "School",
-     "situation": "A female student wants to join the robotics club, but her classmates say robotics is for boys.",
-     "options": [
-        {"text": "Ignore her and move on.", "type": "bad",
-         "feedback": "Ignoring the situation allows the stereotype to continue unchallenged."},
-        {"text": "Agree with the classmates.", "type": "bad",
-         "feedback": "Agreeing reinforces harmful gender stereotypes that limit opportunities."},
-        {"text": "Tell the group hobbies and skills aren't determined by gender, and encourage her to join.", "type": "good",
-         "feedback": "Great! You're challenging stereotypes and supporting inclusion."},
-        {"text": "Ask her how you can support her joining.", "type": "good",
-         "feedback": "Excellent! Supporting her choice respects her autonomy and challenges bias."}
-     ]},
-    # 2
-    {"id": 2, "category": "School",
-     "situation": "A male student is teased because he enjoys dancing.",
-     "options": [
-        {"text": "Ignore him.", "type": "bad",
-         "feedback": "Ignoring the teasing lets the harassment continue and can harm the student."},
-        {"text": "Join the teasing.", "type": "bad",
-         "feedback": "Joining is bullying and reinforces harmful stereotypes about gender and hobbies."},
-        {"text": "Tell the group that hobbies aren't determined by gender.", "type": "good",
-         "feedback": "Great! You're standing up against stereotypes."},
-        {"text": "Ask the student how you can support him.", "type": "good",
-         "feedback": "Excellent! Listening to the person affected is a strong act of allyship."}
-     ]},
-    # 3
-    {"id": 3, "category": "School",
-     "situation": "In a group project, a teacher assigns the design work to the girls and coding to the boys.",
-     "options": [
-        {"text": "Just do the work you're assigned.", "type": "bad",
-         "feedback": "Following along lets outdated stereotypes persist."},
-        {"text": "Swap with someone so you can learn new skills.", "type": "ok",
-         "feedback": "Good — seeking variety challenges the assumption that certain skills 'belong' to a gender."},
-        {"text": "Politely point out that skills aren't gender-specific and ask for fairer roles.", "type": "good",
-         "feedback": "Excellent! Constructive feedback educates and improves the classroom."},
-        {"text": "Complain to friends only.", "type": "bad",
-         "feedback": "Venting may feel good, but it doesn't create change in the classroom."}
-     ]},
-    # 4
-    {"id": 4, "category": "Workplace",
-     "situation": "In a meeting, a woman's idea is ignored. A male colleague repeats it moments later and gets credit.",
-     "options": [
-        {"text": "Let it go — it's not your problem.", "type": "bad",
-         "feedback": "Silence lets the pattern continue. Speaking up supports your colleague."},
-        {"text": "Speak up: 'That was actually [her] idea just now.'", "type": "good",
-         "feedback": "Excellent! Publicly crediting the original speaker corrects the record."},
-        {"text": "Talk to her privately afterward and offer support.", "type": "ok",
-         "feedback": "Good, but only fixes it after the fact. Speaking up in the moment is stronger."},
-        {"text": "Laugh about it later with coworkers.", "type": "bad",
-         "feedback": "Normalizing it as a joke reinforces the behavior instead of challenging it."}
-     ]},
-    # 5
-    {"id": 5, "category": "Workplace",
-     "situation": "A father asks for parental leave and his manager says, 'Real men don't take paternity leave.'",
-     "options": [
-        {"text": "Say nothing — it's not your leave.", "type": "bad",
-         "feedback": "Staying silent lets the manager's bias stand."},
-        {"text": "Support him publicly and say parenting isn't gendered.", "type": "good",
-         "feedback": "Excellent! Normalizing paternity leave helps everyone."},
-        {"text": "Privately tell him the manager was wrong.", "type": "ok",
-         "feedback": "Supporting him privately helps him, but the workplace culture stays unchanged."},
-        {"text": "Agree with the manager.", "type": "bad",
-         "feedback": "Agreeing reinforces a harmful myth and may discourage future parents."}
-     ]},
-    # 6
-    {"id": 6, "category": "Online",
-     "situation": "Someone in a gaming chat tells a female player to 'get back to the kitchen.'",
-     "options": [
-        {"text": "Laugh along with the chat.", "type": "bad",
-         "feedback": "Joining the harassment is complicity. It harms the target and normalizes abuse."},
-        {"text": "Report the message to moderators.", "type": "good",
-         "feedback": "Great! Reporting is the right move — platforms enforce their own rules."},
-        {"text": "Tell them it's not funny and that they should stop.", "type": "good",
-         "feedback": "Excellent! Directly calling out harassment helps shift the culture."},
-        {"text": "Leave the chat silently.", "type": "ok",
-         "feedback": "You're not part of the harm, but the target is still alone."}
-     ]},
-    # 7
-    {"id": 7, "category": "Online",
-     "situation": "A classmate posts a gender-based 'joke' meme on a group chat. Several people 'like' it.",
-     "options": [
-        {"text": "Ignore it — memes are harmless.", "type": "bad",
-         "feedback": "'Harmless' jokes still reinforce stereotypes and make some members feel unwelcome."},
-        {"text": "React with a laughing emoji.", "type": "bad",
-         "feedback": "Reacting positively signals agreement and encourages more of the same."},
-        {"text": "DM the classmate privately and explain why it's hurtful.", "type": "good",
-         "feedback": "Great! A private, respectful message can change minds without public shaming."},
-        {"text": "Reply in the group politely pointing out the stereotype.", "type": "ok",
-         "feedback": "Good, but public call-outs can backfire in group chats. Tone matters."}
-     ]},
-    # 8
-    {"id": 8, "category": "Public",
-     "situation": "On a bus, an older man tells a young woman with short hair that she 'looks like a man.'",
-     "options": [
-        {"text": "Laugh — it's just a comment.", "type": "bad",
-         "feedback": "Laughing endorses the harassment and can humiliate the woman."},
-        {"text": "Sit nearby and offer her a supportive nod.", "type": "ok",
-         "feedback": "Small support helps, but doesn't stop the behavior."},
-        {"text": "Say to the man: 'Her haircut isn't your concern.'", "type": "good",
-         "feedback": "Excellent! Calmly intervening takes courage and protects the target."},
-        {"text": "Take out your phone and record.", "type": "ok",
-         "feedback": "Recording can help, but only if the target wants it. Otherwise it can add stress."}
-     ]},
-    # 9
-    {"id": 9, "category": "Family",
-     "situation": "At a family dinner, a relative says boys shouldn't play with dolls.",
-     "options": [
-        {"text": "Change the subject.", "type": "ok",
-         "feedback": "Avoiding the topic keeps the peace, but the stereotype is left standing."},
-        {"text": "Agree to avoid an argument.", "type": "bad",
-         "feedback": "Agreeing strengthens the bias, especially if children are listening."},
-        {"text": "Calmly say that play isn't gendered and children benefit from all toys.", "type": "good",
-         "feedback": "Excellent! You've shared a fact without attacking anyone."},
-        {"text": "Say: 'You're wrong and outdated.'", "type": "ok",
-         "feedback": "Correct in substance, but the tone may cause defensiveness and end the conversation."}
-     ]},
-    # 10
-    {"id": 10, "category": "Family",
-     "situation": "A young person in your family comes out as non-binary and asks everyone to use 'they/them' pronouns.",
-     "options": [
-        {"text": "Say you'll 'never get used to it.'", "type": "bad",
-         "feedback": "Refusing to try signals rejection. Most people adjust within weeks of practice."},
-        {"text": "Use the right pronouns and correct yourself when you slip.", "type": "good",
-         "feedback": "Excellent! Effort matters more than perfection. You're showing respect."},
-        {"text": "Avoid using any pronouns at all.", "type": "ok",
-         "feedback": "Avoiding pronouns may feel safe, but it can feel distant. Practice is better."},
-        {"text": "Tell them it's 'just a phase.'", "type": "bad",
-         "feedback": "Dismissing their identity is hurtful and can damage your relationship."}
-     ]}
-]
+serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"])
+DUMMY_HASH = generate_password_hash(uuid.uuid4().hex)
 
 
 # ============================================================
 # HELPERS
 # ============================================================
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
 def is_valid_email(email):
-    return re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email)
+    return bool(EMAIL_RE.match(email)) and len(email) <= 120
+
+
+def password_problem(pw):
+    if len(pw) < 8:
+        return "Password must be at least 8 characters."
+    if not re.search(r"[A-Za-z]", pw) or not re.search(r"\d", pw):
+        return "Password must contain at least one letter and one number."
+    return None
+
+
+def safe_next(target):
+    """Only allow same-site relative paths (prevents open redirects)."""
+    if not target or not target.startswith("/") or target.startswith("//") or "\\" in target:
+        return None
+    parts = urlparse(target)
+    if parts.scheme or parts.netloc:
+        return None
+    return target
 
 
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
-def save_avatar(file):
-    """Save uploaded avatar with UUID name; optionally resize."""
-    ext = file.filename.rsplit(".", 1)[1].lower()
-    unique_name = f"{uuid.uuid4().hex}.{ext}"
-    path = os.path.join(app.config["UPLOAD_FOLDER"], unique_name)
-    file.save(path)
+def store_avatar(user, file):
+    """Validate + re-encode the upload and keep it in the database. Returns True on success."""
+    data = process_avatar(file.stream)
+    if not data:
+        return False
+    user.avatar_data = data
+    user.avatar = hashlib.sha256(data).hexdigest()[:12]  # doubles as a cache-busting version
+    return True
 
-    try:
-        img = Image.open(path)
-        img.thumbnail((300, 300))
-        img.save(path)
-    except Exception:
-        pass
 
-    return unique_name
+def site_link(endpoint, **values):
+    path = url_for(endpoint, **values)
+    return (SITE_URL + path) if SITE_URL else request.url_root.rstrip("/") + path
+
+
+def send_verification_email(user):
+    token = serializer.dumps({"uid": user.id, "email": user.email}, salt="email-verify")
+    link = site_link("verify_email", token=token)
+    body = (f"Hi {user.username},\n\n"
+            f"Welcome to EqualEdu! Please confirm your email address by opening this link "
+            f"(valid for 24 hours):\n\n{link}\n\n"
+            f"If you didn't create this account, you can ignore this email.\n")
+    ok = send_email(user.email, "Verify your EqualEdu email", body)
+    user.verification_sent_at = utcnow()
+    db.session.commit()
+    return ok
+
+
+def send_reset_email(user):
+    token = serializer.dumps({"uid": user.id, "h": user.password_hash[-12:]}, salt="password-reset")
+    link = site_link("reset_password", token=token)
+    body = (f"Hi {user.username},\n\n"
+            f"We received a request to reset your EqualEdu password. Open this link to "
+            f"choose a new one (valid for 1 hour, works once):\n\n{link}\n\n"
+            f"If you didn't request this, you can safely ignore this email — "
+            f"your password will not change.\n")
+    return send_email(user.email, "Reset your EqualEdu password", body)
+
+
+def verified_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not current_user.is_authenticated:
+            return login_manager.unauthorized()
+        if not current_user.email_verified:
+            if request.path.startswith("/api/"):
+                return jsonify(error="email_not_verified"), 403
+            flash("Please verify your email address to use this activity.", "warning")
+            return redirect(url_for("verify_notice", next=request.path))
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def admin_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not current_user.is_authenticated:
+            return login_manager.unauthorized()
+        if not current_user.is_admin:
+            return render_template("error.html", code=403,
+                                   message="You don't have access to this page."), 403
+        return f(*args, **kwargs)
+    return wrapper
+
+
+ACTIVITIES = ("quiz", "myth_fact", "stories")
+ACTIVITY_LABELS = {"quiz": "📝 Quiz", "myth_fact": "💡 Myth vs Fact", "stories": "🎭 Stories"}
+
+
+def best_percent_by_activity(user_id):
+    rows = (db.session.query(Score.activity, func.max(cast(Score.score, Float) * 100.0 / Score.total))
+            .filter(Score.user_id == user_id, Score.total > 0)
+            .group_by(Score.activity).all())
+    return {a: round(p) for a, p in rows}
+
+
+def compute_badges(best):
+    badges = []
+    if best:
+        badges.append(("🌱", "First Steps", "Completed your first activity"))
+    if best.get("quiz", 0) >= 80:
+        badges.append(("🏅", "Quiz Master", "Scored 80%+ on the Quiz"))
+    if best.get("myth_fact", 0) >= 80:
+        badges.append(("🔍", "Myth Buster", "Scored 80%+ on Myth vs Fact"))
+    if best.get("stories", 0) >= 80:
+        badges.append(("🤝", "Ally", "Scored 80%+ on Stories"))
+    if all(a in best for a in ACTIVITIES):
+        badges.append(("🎓", "Completionist", "Finished all three activities"))
+    return badges
+
+
+@app.context_processor
+def inject_globals():
+    return {"site_url": SITE_URL or request.url_root.rstrip("/")}
+
+
+def save_score(activity, score, total):
+    entry = Score(user_id=current_user.id, activity=activity, score=score, total=total)
+    db.session.add(entry)
+    db.session.commit()
+    return entry
+
+
+def json_body():
+    return request.get_json(silent=True) or {}
+
+
+def as_int(value):
+    """Strict int (rejects bool/str/None)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 # ============================================================
@@ -303,36 +301,30 @@ def issues():
     return render_template("issues.html")
 
 
-# >>> Stories now requires login <<<
-@app.route("/stories")
-@login_required
-def stories():
-    """Shuffle options per story so correct answers aren't predictable."""
-    safe_stories = []
-    for s in STORIES:
-        opts = [dict(o) for o in s["options"]]
-        random.shuffle(opts)
-        safe_stories.append({
-            "id": s["id"],
-            "category": s["category"],
-            "situation": s["situation"],
-            "options": opts,
-        })
-    return render_template("stories.html", stories=safe_stories)
-
-
 @app.route("/resources")
 def resources():
     return render_template("resources.html")
+
+
+@app.route("/help")
+def help_page():
+    return render_template("help.html")
+
+
+@app.route("/healthz")
+def healthz():
+    return "ok"
 
 
 # ============================================================
 # AUTH
 # ============================================================
 @app.route("/register", methods=["GET", "POST"])
+@limiter.limit("10 per hour", methods=["POST"])
 def register():
     if current_user.is_authenticated:
         return redirect(url_for("index"))
+    next_page = safe_next(request.args.get("next"))
 
     if request.method == "POST":
         username = request.form.get("username", "").strip()
@@ -342,12 +334,12 @@ def register():
 
         if not username or not email or not password:
             flash("All fields are required.", "error")
-        elif len(username) < 3:
-            flash("Username must be at least 3 characters.", "error")
+        elif not USERNAME_RE.match(username):
+            flash("Username must be 3-30 characters: letters, numbers, dots, dashes or underscores.", "error")
         elif not is_valid_email(email):
             flash("Please enter a valid email address.", "error")
-        elif len(password) < 6:
-            flash("Password must be at least 6 characters.", "error")
+        elif password_problem(password):
+            flash(password_problem(password), "error")
         elif password != confirm:
             flash("Passwords do not match.", "error")
         elif User.query.filter_by(username=username).first():
@@ -355,25 +347,24 @@ def register():
         elif User.query.filter_by(email=email).first():
             flash("Email already registered.", "error")
         else:
-            user = User(
-                username=username,
-                email=email,
-                password_hash=generate_password_hash(password)
-            )
+            user = User(username=username, email=email,
+                        password_hash=generate_password_hash(password))
             db.session.add(user)
             db.session.commit()
             login_user(user)
-            flash(f"Welcome, {username}! Your account has been created.", "success")
-            next_page = request.args.get("next")
-            return redirect(next_page or url_for("index"))
+            send_verification_email(user)
+            flash(f"Welcome, {username}! We sent a verification link to {email}.", "success")
+            return redirect(url_for("verify_notice", next=next_page) if next_page else url_for("verify_notice"))
 
-    return render_template("register.html")
+    return render_template("register.html", next_page=next_page)
 
 
 @app.route("/login", methods=["GET", "POST"])
+@limiter.limit("10 per minute;50 per hour", methods=["POST"])
 def login():
     if current_user.is_authenticated:
         return redirect(url_for("index"))
+    next_page = safe_next(request.args.get("next"))
 
     if request.method == "POST":
         identifier = request.form.get("identifier", "").strip()
@@ -384,23 +375,125 @@ def login():
             (User.username == identifier) | (User.email == identifier.lower())
         ).first()
 
-        if user and check_password_hash(user.password_hash, password):
+        # Always run one hash check so response time doesn't reveal whether the account exists.
+        stored_hash = user.password_hash if user else DUMMY_HASH
+        if check_password_hash(stored_hash, password) and user:
             login_user(user, remember=remember)
             flash(f"Welcome back, {user.username}!", "success")
-            next_page = request.args.get("next")
             return redirect(next_page or url_for("index"))
-        else:
-            flash("Invalid username/email or password.", "error")
+        flash("Invalid username/email or password.", "error")
 
-    return render_template("login.html")
+    return render_template("login.html", next_page=next_page)
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 @login_required
 def logout():
     logout_user()
+    session.clear()
     flash("You have been logged out.", "success")
     return redirect(url_for("index"))
+
+
+# ---------- Email verification ----------
+@app.route("/verify-notice")
+@login_required
+def verify_notice():
+    if current_user.email_verified:
+        return redirect(safe_next(request.args.get("next")) or url_for("index"))
+    return render_template("verify_notice.html", next_page=safe_next(request.args.get("next")))
+
+
+@app.route("/verify/<token>")
+def verify_email(token):
+    try:
+        data = serializer.loads(token, salt="email-verify", max_age=VERIFY_MAX_AGE)
+    except SignatureExpired:
+        flash("That verification link has expired. Log in and request a new one.", "error")
+        return redirect(url_for("verify_notice") if current_user.is_authenticated else url_for("login"))
+    except BadSignature:
+        flash("That verification link is invalid.", "error")
+        return redirect(url_for("index"))
+
+    user = db.session.get(User, data.get("uid"))
+    if not user or user.email != data.get("email"):
+        flash("That verification link is no longer valid.", "error")
+        return redirect(url_for("index"))
+
+    if not user.email_verified:
+        user.email_verified = True
+        db.session.commit()
+    flash("Email verified! You can now use all activities. ✅", "success")
+    return redirect(url_for("index") if current_user.is_authenticated else url_for("login"))
+
+
+@app.route("/resend-verification", methods=["POST"])
+@login_required
+@limiter.limit("5 per hour")
+def resend_verification():
+    if current_user.email_verified:
+        flash("Your email is already verified.", "success")
+        return redirect(url_for("index"))
+    last = current_user.verification_sent_at
+    if last is not None:
+        elapsed = (utcnow().replace(tzinfo=None) - last.replace(tzinfo=None)).total_seconds()
+        if elapsed < RESEND_COOLDOWN:
+            flash(f"Please wait {int(RESEND_COOLDOWN - elapsed) + 1} seconds before requesting another email.", "warning")
+            return redirect(request.referrer or url_for("verify_notice"))
+    if send_verification_email(current_user):
+        flash(f"Verification email sent to {current_user.email}.", "success")
+    else:
+        flash("We couldn't send the email right now. Please try again later.", "error")
+    return redirect(url_for("verify_notice"))
+
+
+# ---------- Forgot / reset password ----------
+@app.route("/forgot-password", methods=["GET", "POST"])
+@limiter.limit("5 per hour", methods=["POST"])
+def forgot_password():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        user = User.query.filter_by(email=email).first() if is_valid_email(email) else None
+        if user:
+            send_reset_email(user)
+        # Same message either way so attackers can't discover which emails are registered.
+        flash("If that email is registered, a password reset link is on its way.", "success")
+        return redirect(url_for("login"))
+    return render_template("forgot_password.html")
+
+
+@app.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    try:
+        data = serializer.loads(token, salt="password-reset", max_age=RESET_MAX_AGE)
+    except SignatureExpired:
+        flash("That reset link has expired. Please request a new one.", "error")
+        return redirect(url_for("forgot_password"))
+    except BadSignature:
+        flash("That reset link is invalid.", "error")
+        return redirect(url_for("forgot_password"))
+
+    user = db.session.get(User, data.get("uid"))
+    # The hash fragment changes once the password is changed, so each link works only once.
+    if not user or user.password_hash[-12:] != data.get("h"):
+        flash("That reset link has already been used or is no longer valid.", "error")
+        return redirect(url_for("forgot_password"))
+
+    if request.method == "POST":
+        new_password = request.form.get("new_password", "")
+        confirm = request.form.get("confirm_password", "")
+        if password_problem(new_password):
+            flash(password_problem(new_password), "error")
+        elif new_password != confirm:
+            flash("Passwords do not match.", "error")
+        else:
+            user.password_hash = generate_password_hash(new_password)
+            user.email_verified = True  # they just proved they own this inbox
+            db.session.commit()
+            flash("Password updated! Please log in with your new password. 🔒", "success")
+            return redirect(url_for("login"))
+
+    return render_template("reset_password.html", token=token)
 
 
 # ============================================================
@@ -409,9 +502,17 @@ def logout():
 @app.route("/profile")
 @login_required
 def profile():
-    scores = Score.query.filter_by(user_id=current_user.id)\
-                        .order_by(Score.created_at.desc()).all()
-    return render_template("profile.html", scores=scores)
+    scores = (Score.query.filter_by(user_id=current_user.id)
+              .order_by(Score.created_at.desc()).all())
+    best = best_percent_by_activity(current_user.id)
+    attempts = {a: 0 for a in ACTIVITIES}
+    for s in scores:
+        if s.activity in attempts:
+            attempts[s.activity] += 1
+    return render_template("profile.html", scores=scores, best=best, attempts=attempts,
+                           badges=compute_badges(best), labels=ACTIVITY_LABELS,
+                           activities=ACTIVITIES,
+                           completed_all=all(a in best for a in ACTIVITIES))
 
 
 @app.route("/profile/edit", methods=["GET", "POST"])
@@ -420,29 +521,33 @@ def edit_profile():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         email = request.form.get("email", "").strip().lower()
+        show_lb = bool(request.form.get("show_on_leaderboard"))
 
         if not username or not email:
             flash("Username and email are required.", "error")
-        elif len(username) < 3:
-            flash("Username must be at least 3 characters.", "error")
+        elif username != current_user.username and not USERNAME_RE.match(username):
+            flash("Username must be 3-30 characters: letters, numbers, dots, dashes or underscores.", "error")
         elif not is_valid_email(email):
             flash("Please enter a valid email address.", "error")
         else:
-            existing_user = User.query.filter(
-                User.username == username, User.id != current_user.id
-            ).first()
-            existing_email = User.query.filter(
-                User.email == email, User.id != current_user.id
-            ).first()
-
-            if existing_user:
+            taken_user = User.query.filter(User.username == username, User.id != current_user.id).first()
+            taken_email = User.query.filter(User.email == email, User.id != current_user.id).first()
+            if taken_user:
                 flash("Username already taken.", "error")
-            elif existing_email:
+            elif taken_email:
                 flash("Email already registered.", "error")
             else:
+                email_changed = email != current_user.email
                 current_user.username = username
                 current_user.email = email
+                current_user.show_on_leaderboard = show_lb
+                if email_changed:
+                    current_user.email_verified = False
                 db.session.commit()
+                if email_changed:
+                    send_verification_email(current_user)
+                    flash("Profile updated. We sent a verification link to your new email address.", "success")
+                    return redirect(url_for("verify_notice"))
                 flash("Profile updated successfully! ✨", "success")
                 return redirect(url_for("profile"))
 
@@ -459,8 +564,8 @@ def settings():
 
         if not check_password_hash(current_user.password_hash, current_password):
             flash("Current password is incorrect.", "error")
-        elif len(new_password) < 6:
-            flash("New password must be at least 6 characters.", "error")
+        elif password_problem(new_password):
+            flash(password_problem(new_password), "error")
         elif new_password != confirm_password:
             flash("New passwords do not match.", "error")
         else:
@@ -475,32 +580,17 @@ def settings():
 @app.route("/profile/update-avatar", methods=["POST"])
 @login_required
 def update_avatar():
-    if "avatar" not in request.files:
+    file = request.files.get("avatar")
+    if not file or file.filename == "":
         flash("No file selected.", "error")
         return redirect(url_for("edit_profile"))
-
-    file = request.files["avatar"]
-
-    if file.filename == "":
-        flash("No file selected.", "error")
-        return redirect(url_for("edit_profile"))
-
     if not allowed_file(file.filename):
         flash("Only PNG, JPG, JPEG, GIF, or WEBP images are allowed.", "error")
         return redirect(url_for("edit_profile"))
-
-    if current_user.avatar and current_user.avatar != "default.svg":
-        old_path = os.path.join(app.config["UPLOAD_FOLDER"], current_user.avatar)
-        if os.path.exists(old_path):
-            try:
-                os.remove(old_path)
-            except OSError:
-                pass
-
-    new_name = save_avatar(file)
-    current_user.avatar = new_name
+    if not store_avatar(current_user, file):
+        flash("That file isn't a valid image. Please choose another one.", "error")
+        return redirect(url_for("edit_profile"))
     db.session.commit()
-
     flash("Profile picture updated! ✨", "success")
     return redirect(url_for("edit_profile"))
 
@@ -508,97 +598,243 @@ def update_avatar():
 @app.route("/profile/remove-avatar", methods=["POST"])
 @login_required
 def remove_avatar():
-    if current_user.avatar and current_user.avatar != "default.svg":
-        old_path = os.path.join(app.config["UPLOAD_FOLDER"], current_user.avatar)
-        if os.path.exists(old_path):
-            try:
-                os.remove(old_path)
-            except OSError:
-                pass
     current_user.avatar = "default.svg"
+    current_user.avatar_data = None
     db.session.commit()
     flash("Profile picture removed.", "success")
     return redirect(url_for("edit_profile"))
 
 
+@app.route("/avatar/<int:user_id>")
+def avatar(user_id):
+    user = db.session.get(User, user_id)
+    if not user or not user.avatar_data:
+        abort(404)
+    resp = Response(user.avatar_data, mimetype="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"  # URL changes with ?v=
+    return resp
+
+
 # ============================================================
-# PROTECTED PAGES
+# ACTIVITY PAGES (login + verified email required)
 # ============================================================
 @app.route("/quiz")
-@login_required
+@verified_required
 def quiz():
-    return render_template("quiz.html")
+    return render_template("quiz.html", total=len(QUIZ_QUESTIONS))
 
 
 @app.route("/myth-fact")
-@login_required
+@verified_required
 def myth_fact():
-    return render_template("myth_fact.html", items=MYTH_FACTS)
+    session["mf"] = {"answers": {}}
+    items = [{"id": i, "statement": m["statement"]} for i, m in enumerate(MYTH_FACTS)]
+    return render_template("myth_fact.html", items=items)
+
+
+@app.route("/stories")
+@verified_required
+def stories():
+    """Options are shuffled; the correct/best choices are never sent to the browser."""
+    session["stories"] = {"answers": {}}
+    safe_stories = []
+    for s in STORIES:
+        opts = [{"oid": i, "text": o["text"]} for i, o in enumerate(s["options"])]
+        random.shuffle(opts)
+        safe_stories.append({"id": s["id"], "category": s["category"],
+                             "situation": s["situation"], "options": opts})
+    return render_template("stories.html", stories=safe_stories,
+                           max_points=len(STORIES) * max(STORY_POINTS.values()))
 
 
 # ============================================================
-# APIs
+# ACTIVITY APIs (scores are computed on the server, never trusted from the browser)
 # ============================================================
 @app.route("/api/quiz")
-@login_required
+@verified_required
 def api_quiz():
-    safe = [{"q": q["q"], "options": q["options"]} for q in QUIZ_QUESTIONS]
-    random.shuffle(safe)
-    return jsonify(safe)
+    order = list(range(len(QUIZ_QUESTIONS)))
+    random.shuffle(order)
+    session["quiz"] = {"order": order, "answers": {}}
+    return jsonify([{"id": i, "q": QUIZ_QUESTIONS[i]["q"],
+                     "options": QUIZ_QUESTIONS[i]["options"]} for i in order])
 
 
 @app.route("/api/quiz/check", methods=["POST"])
-@login_required
+@verified_required
 def check_answer():
-    data = request.get_json()
-    question = data.get("question")
-    selected = data.get("selected")
-    for q in QUIZ_QUESTIONS:
-        if q["q"] == question:
-            correct = (selected == q["answer"])
-            return jsonify({
-                "correct": correct,
-                "correctIndex": q["answer"],
-                "explain": q["explain"]
-            })
-    return jsonify({"error": "Question not found"}), 404
+    data = json_body()
+    qid, selected = as_int(data.get("id")), as_int(data.get("selected"))
+    state = session.get("quiz")
+    if not state or qid not in state["order"]:
+        return jsonify(error="No active quiz. Please reload the page."), 400
+    q = QUIZ_QUESTIONS[qid]
+    if selected is None or not 0 <= selected < len(q["options"]):
+        return jsonify(error="Invalid option."), 400
+    if str(qid) in state["answers"]:
+        return jsonify(error="Already answered."), 409
+    correct = selected == q["answer"]
+    state["answers"][str(qid)] = correct
+    session["quiz"] = state
+    return jsonify(correct=correct, correctIndex=q["answer"], explain=q["explain"])
 
 
 @app.route("/api/quiz/submit", methods=["POST"])
-@login_required
+@verified_required
 def submit_quiz():
-    data = request.get_json()
-    score = int(data.get("score", 0))
-    total = int(data.get("total", len(QUIZ_QUESTIONS)))
-    entry = Score(user_id=current_user.id, activity="quiz", score=score, total=total)
-    db.session.add(entry)
-    db.session.commit()
-    return jsonify({"ok": True, "id": entry.id})
+    state = session.get("quiz")
+    if not state or len(state["answers"]) != len(state["order"]):
+        return jsonify(error="Finish all questions first."), 400
+    score = sum(1 for ok in state["answers"].values() if ok)
+    total = len(state["order"])
+    entry = save_score("quiz", score, total)
+    session.pop("quiz", None)
+    return jsonify(ok=True, id=entry.id, score=score, total=total)
+
+
+@app.route("/api/myth-fact/check", methods=["POST"])
+@verified_required
+def check_myth_fact():
+    data = json_body()
+    mid, guess = as_int(data.get("id")), data.get("guess")
+    state = session.get("mf")
+    if not state or mid is None or not 0 <= mid < len(MYTH_FACTS) or guess not in ("myth", "fact"):
+        return jsonify(error="Invalid request."), 400
+    if str(mid) in state["answers"]:
+        return jsonify(error="Already answered."), 409
+    item = MYTH_FACTS[mid]
+    correct = guess == item["answer"]
+    state["answers"][str(mid)] = correct
+    session["mf"] = state
+    return jsonify(correct=correct, explain=item["explain"])
 
 
 @app.route("/api/myth-fact/submit", methods=["POST"])
-@login_required
+@verified_required
 def submit_myth_fact():
-    data = request.get_json()
-    score = int(data.get("score", 0))
-    total = int(data.get("total", len(MYTH_FACTS)))
-    entry = Score(user_id=current_user.id, activity="myth_fact", score=score, total=total)
-    db.session.add(entry)
-    db.session.commit()
-    return jsonify({"ok": True, "id": entry.id})
+    state = session.get("mf")
+    if not state or len(state["answers"]) != len(MYTH_FACTS):
+        return jsonify(error="Finish all statements first."), 400
+    score = sum(1 for ok in state["answers"].values() if ok)
+    entry = save_score("myth_fact", score, len(MYTH_FACTS))
+    session.pop("mf", None)
+    return jsonify(ok=True, id=entry.id, score=score, total=len(MYTH_FACTS))
+
+
+@app.route("/api/stories/check", methods=["POST"])
+@verified_required
+def check_story():
+    data = json_body()
+    sid, oid = as_int(data.get("story_id")), as_int(data.get("oid"))
+    state = session.get("stories")
+    story = next((s for s in STORIES if s["id"] == sid), None)
+    if not state or not story or oid is None or not 0 <= oid < len(story["options"]):
+        return jsonify(error="Invalid request."), 400
+    if str(sid) in state["answers"]:
+        return jsonify(error="Already answered."), 409
+    option = story["options"][oid]
+    points = STORY_POINTS[option["type"]]
+    state["answers"][str(sid)] = points
+    session["stories"] = state
+    return jsonify(type=option["type"], feedback=option["feedback"], points=points)
 
 
 @app.route("/api/stories/submit", methods=["POST"])
-@login_required
+@verified_required
 def submit_stories():
-    """Save the user's story choices as a score entry."""
-    data = request.get_json()
-    score = int(data.get("score", 0))
-    total = int(data.get("total", len(STORIES)))
-    entry = Score(user_id=current_user.id, activity="stories", score=score, total=total)
-    db.session.add(entry)
-    db.session.commit()
-    return jsonify({"ok": True, "id": entry.id})
+    state = session.get("stories")
+    if not state or len(state["answers"]) != len(STORIES):
+        return jsonify(error="Finish all scenarios first."), 400
+    score = sum(state["answers"].values())
+    total = len(STORIES) * max(STORY_POINTS.values())
+    entry = save_score("stories", score, total)
+    session.pop("stories", None)
+    return jsonify(ok=True, id=entry.id, score=score, total=total)
+
+
+# ============================================================
+# LEADERBOARD, CERTIFICATE, ADMIN
+# ============================================================
+@app.route("/leaderboard")
+@login_required
+def leaderboard():
+    rows = (db.session.query(Score.user_id, Score.activity,
+                             func.max(cast(Score.score, Float) * 100.0 / Score.total))
+            .filter(Score.total > 0).group_by(Score.user_id, Score.activity).all())
+    totals = {}
+    for uid, activity, pct in rows:
+        entry = totals.setdefault(uid, {"points": 0, "done": 0})
+        entry["points"] += round(pct)
+        entry["done"] += 1
+
+    visible = {u.id: u for u in User.query.filter(User.id.in_(list(totals) or [0])).all()
+               if u.show_on_leaderboard and u.email_verified}
+    ranked = sorted(((visible[uid], t) for uid, t in totals.items() if uid in visible),
+                    key=lambda x: (-x[1]["points"], -x[1]["done"], x[0].username.lower()))
+    top = [{"rank": i + 1, "user": u, **t} for i, (u, t) in enumerate(ranked[:10])]
+    me = next(({"rank": i + 1, **t} for i, (u, t) in enumerate(ranked) if u.id == current_user.id), None)
+    return render_template("leaderboard.html", top=top, me=me)
+
+
+@app.route("/certificate")
+@login_required
+def certificate():
+    best = best_percent_by_activity(current_user.id)
+    if not all(a in best for a in ACTIVITIES):
+        flash("Finish the Quiz, Myth vs Fact and Stories to unlock your certificate.", "warning")
+        return redirect(url_for("profile"))
+    return render_template("certificate.html", best=best, labels=ACTIVITY_LABELS,
+                           activities=ACTIVITIES, today=utcnow())
+
+
+@app.route("/admin")
+@admin_required
+def admin():
+    week_ago = utcnow().replace(tzinfo=None) - timedelta(days=7)
+    stats = {
+        "users": User.query.count(),
+        "verified": User.query.filter_by(email_verified=True).count(),
+        "new_week": User.query.filter(User.created_at >= week_ago).count(),
+        "attempts": Score.query.count(),
+    }
+    per_activity = []
+    for a in ACTIVITIES:
+        n = Score.query.filter_by(activity=a).count()
+        avg = (db.session.query(func.avg(cast(Score.score, Float) * 100.0 / Score.total))
+               .filter(Score.activity == a, Score.total > 0).scalar())
+        per_activity.append({"label": ACTIVITY_LABELS[a], "attempts": n,
+                             "avg": round(avg) if avg is not None else None})
+    recent = User.query.order_by(User.created_at.desc()).limit(10).all()
+    return render_template("admin.html", stats=stats, per_activity=per_activity, recent=recent)
+
+
+# ============================================================
+# SECURITY HEADERS
+# ============================================================
+CSP = ("default-src 'self'; "
+       "script-src 'self'; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src https://fonts.gstatic.com; "
+       "img-src 'self' data:; "
+       "connect-src 'self'; "
+       "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+
+
+@app.after_request
+def set_security_headers(resp):
+    h = resp.headers
+    h["Content-Security-Policy"] = CSP
+    h["X-Content-Type-Options"] = "nosniff"
+    h["X-Frame-Options"] = "DENY"
+    h["Referrer-Policy"] = "no-referrer"          # keeps reset/verify tokens out of Referer headers
+    h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    h["Cross-Origin-Opener-Policy"] = "same-origin"
+    h["Cross-Origin-Resource-Policy"] = "same-origin"
+    if IS_HTTPS:
+        h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.endpoint not in ("static", "avatar"):
+        h["Cache-Control"] = "no-store"             # never cache pages with personal data/tokens
+    return resp
 
 
 # ============================================================
@@ -607,15 +843,47 @@ def submit_stories():
 @app.errorhandler(413)
 def too_large(e):
     flash("File is too large. Maximum size is 2 MB.", "error")
-    return redirect(url_for("edit_profile"))
+    return redirect(url_for("edit_profile") if current_user.is_authenticated else url_for("index"))
+
+
+@app.errorhandler(CSRFError)
+def csrf_error(e):
+    if request.path.startswith("/api/"):
+        return jsonify(error="Your session expired. Please reload the page."), 400
+    flash("Your session expired. Please try again.", "error")
+    return redirect(request.referrer or url_for("index"))
+
+
+@app.errorhandler(429)
+def rate_limited(e):
+    if request.path.startswith("/api/"):
+        return jsonify(error="Too many requests. Please slow down."), 429
+    return render_template("error.html", code=429,
+                           message="Too many attempts. Please wait a few minutes and try again."), 429
+
+
+@app.errorhandler(404)
+def not_found(e):
+    return render_template("error.html", code=404, message="We couldn't find that page."), 404
+
+
+@app.errorhandler(500)
+def server_error(e):
+    return render_template("error.html", code=500,
+                           message="Something went wrong on our side. Please try again later."), 500
 
 
 # ============================================================
 # INIT DB
 # ============================================================
 with app.app_context():
-    db.create_all()
+    try:
+        db.create_all()
+    except Exception as exc:  # never dump a traceback: it could expose connection details
+        sys.exit(f"FATAL: cannot reach the database ({type(exc).__name__}). "
+                 "Check TURSO_DATABASE_URL / TURSO_AUTH_TOKEN, then run: python check_db.py")
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    # Local development only. In production run with gunicorn / PythonAnywhere.
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host="127.0.0.1", port=5000)

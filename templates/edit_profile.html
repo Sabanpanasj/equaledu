@@ -3,32 +3,22 @@
 {% block content %}
 
 <div class="edit-profile-wrap">
-
     <div class="auth-card edit-profile-card">
         <h1>✏️ Edit Profile</h1>
         <p class="auth-sub">Update your picture, username, or email.</p>
 
-        <!-- ---------- AVATAR SECTION ---------- -->
         <div class="edit-avatar-section">
             <div class="edit-avatar-preview">
-                <img src="{{ current_user.avatar_url }}"
-                     alt="{{ current_user.username }}"
-                     id="avatar-preview"
-                     onerror="this.onerror=null; this.src='/static/uploads/default.svg';">
+                <img src="{{ current_user.avatar_url }}" alt="{{ current_user.username }}" id="avatar-preview"
+                     data-fallback="/static/uploads/default.svg">
             </div>
 
-            <form action="/profile/update-avatar"
-                  method="POST"
-                  enctype="multipart/form-data"
-                  class="avatar-form"
-                  id="avatar-form">
-                <label for="avatar-input" class="file-btn">
-                    📷 Change Picture
-                </label>
-                <input type="file"
-                       id="avatar-input"
-                       name="avatar"
-                       accept="image/png,image/jpeg,image/jpg,image/gif,image/webp">
+            <form action="/profile/update-avatar" method="POST" enctype="multipart/form-data"
+                  class="avatar-form" id="avatar-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label for="avatar-input" class="file-btn">📷 Change Picture</label>
+                <input type="file" id="avatar-input" name="avatar"
+                       accept="image/png,image/jpeg,image/gif,image/webp">
                 <button type="submit" class="btn btn-primary save-avatar-btn" id="save-avatar-btn" style="display:none;">
                     Save Picture
                 </button>
@@ -36,56 +26,37 @@
             </form>
 
             {% if current_user.avatar and current_user.avatar != 'default.svg' %}
-            <form action="/profile/remove-avatar" method="POST" class="remove-avatar-form">
-                <button type="submit" class="danger-btn"
-                        onclick="return confirm('Remove your profile picture?');">
-                    🗑️ Remove Picture
-                </button>
+            <form action="/profile/remove-avatar" method="POST" class="remove-avatar-form" data-confirm="Remove your profile picture?">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="danger-btn">🗑️ Remove Picture</button>
             </form>
             {% endif %}
         </div>
 
-        <!-- ---------- ACCOUNT INFO SECTION ---------- -->
         <div class="edit-info-section">
             <form method="POST" class="auth-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <label>Username
-                    <input type="text" name="username" required minlength="3"
+                    <input type="text" name="username" required minlength="3" maxlength="30"
                            value="{{ current_user.username }}">
                 </label>
                 <label>Email
-                    <input type="email" name="email" required
-                           value="{{ current_user.email }}">
+                    <input type="email" name="email" required value="{{ current_user.email }}">
+                    <span class="hint">
+                        {% if current_user.email_verified %}✅ Verified{% else %}⚠️ Not verified yet{% endif %}
+                        — changing your email requires verifying the new address.
+                    </span>
+                </label>
+                <label class="checkbox-label">
+                    <input type="checkbox" name="show_on_leaderboard" {% if current_user.show_on_leaderboard %}checked{% endif %}>
+                    Show my username on the leaderboard
                 </label>
                 <button type="submit" class="btn btn-primary full">Save Changes</button>
             </form>
         </div>
 
-        <p class="auth-switch">
-            <a href="/profile">← Back to Profile</a>
-        </p>
+        <p class="auth-switch"><a href="/profile">← Back to Profile</a></p>
     </div>
 </div>
-
-<script>
-    // Live preview when a file is chosen
-    document.addEventListener('DOMContentLoaded', () => {
-        const input = document.getElementById('avatar-input');
-        const preview = document.getElementById('avatar-preview');
-        const saveBtn = document.getElementById('save-avatar-btn');
-        if (!input || !preview) return;
-
-        input.addEventListener('change', () => {
-            const file = input.files && input.files[0];
-            if (!file) {
-                saveBtn.style.display = 'none';
-                return;
-            }
-            const url = URL.createObjectURL(file);
-            preview.src = url;
-            preview.onload = () => URL.revokeObjectURL(url);
-            saveBtn.style.display = 'inline-flex';
-        });
-    });
-</script>
 
 {% endblock %}

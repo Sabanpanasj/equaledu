@@ -2,27 +2,26 @@
 {% block title %}Login{% endblock %}
 {% block content %}
 <div class="auth-card">
-    <img src="{{ url_for('static', filename='images/logo.png') }}"
-         alt="GenderAware logo"
-         class="auth-logo"
-         onerror="this.style.display='none'">
+    <img src="{{ url_for('static', filename='images/logo.png') }}" alt="EqualEdu logo"
+         class="auth-logo" data-hide-on-error>
 
     <h1>Login</h1>
     <p class="auth-sub">Welcome back! Please sign in to continue.</p>
 
-    {% if request.args.get('next') %}
+    {% if next_page %}
     <div class="login-hint">
         🔒 You need an account to save your progress. Please log in or
-        <a href="/register?next={{ request.args.get('next') }}">register here</a>.
+        <a href="/register?next={{ next_page|urlencode }}">register here</a>.
     </div>
     {% endif %}
 
     <form method="POST" class="auth-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Username or Email
-            <input type="text" name="identifier" required autofocus>
+            <input type="text" name="identifier" required autofocus autocomplete="username">
         </label>
         <label>Password
-            <input type="password" name="password" required>
+            <input type="password" name="password" required autocomplete="current-password">
         </label>
         <label class="checkbox-label">
             <input type="checkbox" name="remember"> Remember me
@@ -30,8 +29,7 @@
         <button type="submit" class="btn btn-primary full">Login</button>
     </form>
 
-    <p class="auth-switch">
-        Don't have an account? <a href="/register">Register here</a>
-    </p>
+    <p class="auth-switch"><a href="/forgot-password">Forgot your password?</a></p>
+    <p class="auth-switch">Don't have an account? <a href="/register">Register here</a></p>
 </div>
 {% endblock %}

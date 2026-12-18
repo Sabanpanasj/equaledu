@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Certificate{% endblock %}
+{% block content %}
+<div class="cert-tools no-print">
+    <label>Name on certificate:
+        <input type="text" id="cert-name-input" value="{{ current_user.username }}" maxlength="60">
+    </label>
+    <button class="btn btn-primary" data-print>🖨️ Print / Save as PDF</button>
+</div>
+
+<div class="certificate">
+    <div class="cert-eyebrow">EqualEdu</div>
+    <h1 class="cert-title">Certificate of Completion</h1>
+    <p>This certifies that</p>
+    <div class="cert-name" id="cert-name">{{ current_user.username }}</div>
+    <p>has completed all learning activities on the EqualEdu gender and society platform:</p>
+    <ul class="cert-list">
+        {% for a in activities %}
+        <li>{{ labels[a] }} — best score <strong>{{ best[a] }}%</strong></li>
+        {% endfor %}
+    </ul>
+    <p class="cert-date">Issued {{ today.strftime('%B %d, %Y') }}</p>
+</div>
+{% endblock %}

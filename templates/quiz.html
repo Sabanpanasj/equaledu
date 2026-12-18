@@ -2,14 +2,14 @@
 {% block title %}Interactive Quiz{% endblock %}
 {% block content %}
 <h1>Interactive Quiz</h1>
-<p>Answer 10 questions. You'll get instant feedback after each one!</p>
+<p>Answer {{ total }} questions. You'll get instant feedback after each one!</p>
 
 <div id="quiz-container">
     <div id="quiz-progress"></div>
-    <div id="quiz-question"></div>
+    <div id="quiz-question">Loading questions…</div>
     <div id="quiz-options"></div>
-    <div id="quiz-feedback"></div>
+    <div id="quiz-feedback" role="status" aria-live="polite"></div>
     <button id="next-btn" class="btn btn-primary" style="display:none;">Next →</button>
-    <div id="quiz-result" style="display:none;"></div>
+    <div id="quiz-result" style="display:none;" role="status" aria-live="polite"></div>
 </div>
 {% endblock %}

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Leaderboard{% endblock %}
+{% block content %}
+<h1>🏆 Leaderboard</h1>
+<p>Points are your best percentage in each activity (max 300). Only verified members who opted in are shown — you can change this in <a href="/profile/edit" style="color:var(--teal);">Edit Profile</a>.</p>
+
+{% if top %}
+<table class="scores-table">
+    <thead><tr><th>#</th><th>Member</th><th>Activities</th><th>Points</th></tr></thead>
+    <tbody>
+        {% for row in top %}
+        <tr {% if row.user.id == current_user.id %}class="me-row"{% endif %}>
+            <td>{% if row.rank == 1 %}🥇{% elif row.rank == 2 %}🥈{% elif row.rank == 3 %}🥉{% else %}{{ row.rank }}{% endif %}</td>
+            <td class="lb-member"><img src="{{ row.user.avatar_url }}" alt="" class="nav-avatar"
+                 data-fallback="/static/uploads/default.svg"> {{ row.user.username }}</td>
+            <td>{{ row.done }} / 3</td>
+            <td><strong>{{ row.points }}</strong></td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% else %}
+<p>No scores yet — be the first! Try the <a href="/quiz" style="color:var(--teal);">Quiz</a>.</p>
+{% endif %}
+
+{% if me and (not top or me.rank > top|length) %}
+<p class="hint" style="margin-top:1rem;">Your rank: <strong>#{{ me.rank }}</strong> with {{ me.points }} points.</p>
+{% endif %}
+{% endblock %}
