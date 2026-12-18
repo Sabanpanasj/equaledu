@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="auth-card">
+    <h1>⚙️ Settings</h1>
+    <p class="auth-sub">Change your password.</p>
+
+    <form method="POST" class="auth-form">
+        <label>Current Password
+            <input type="password" name="current_password" required autofocus>
+        </label>
+        <label>New Password
+            <input type="password" name="new_password" required minlength="6">
+        </label>
+        <label>Confirm New Password
+            <input type="password" name="confirm_password" required minlength="6">
+        </label>
+        <button type="submit" class="btn btn-primary full">Change Password</button>
+    </form>
+
+    <p class="auth-switch">
+        <a href="/profile">← Back to Profile</a>
+    </p>
+</div>
+{% endblock %}

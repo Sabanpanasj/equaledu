@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Interactive Quiz{% endblock %}
+{% block content %}
+<h1>Interactive Quiz</h1>
+<p>Answer 10 questions. You'll get instant feedback after each one!</p>
+
+<div id="quiz-container">
+    <div id="quiz-progress"></div>
+    <div id="quiz-question"></div>
+    <div id="quiz-options"></div>
+    <div id="quiz-feedback"></div>
+    <button id="next-btn" class="btn btn-primary" style="display:none;">Next →</button>
+    <div id="quiz-result" style="display:none;"></div>
+</div>
+{% endblock %}

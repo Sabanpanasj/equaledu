@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Stories & Experiences{% endblock %}
+{% block content %}
+<h1>Stories &amp; Experiences</h1>
+<p>Read each situation and choose how you would respond. Your choices are scored — thoughtful responses count as points.</p>
+
+<!-- Progress bar -->
+<div class="stories-progress">
+    <div class="stories-progress-bar">
+        <div class="stories-progress-fill" id="stories-progress-fill"></div>
+    </div>
+    <span class="stories-progress-text">
+        Answered: <strong id="stories-answered">0</strong> / {{ stories|length }}
+        &nbsp;•&nbsp;
+        Points: <strong id="stories-points">0</strong>
+    </span>
+</div>
+
+<div id="stories-container">
+    {% for story in stories %}
+    <div class="story" data-story-id="{{ story.id }}">
+        <div class="story-header">
+            <span class="story-category">{{ story.category }}</span>
+            <span class="story-number">Scenario {{ loop.index }}</span>
+        </div>
+        <p class="situation"><strong>Situation:</strong> {{ story.situation }}</p>
+        <div class="story-options">
+            {% for opt in story.options %}
+            <button class="btn story-btn"
+                    data-type="{{ opt.type }}"
+                    data-feedback="{{ opt.feedback }}">{{ opt.text }}</button>
+            {% endfor %}
+        </div>
+        <div class="story-feedback"></div>
+    </div>
+    {% endfor %}
+</div>
+
+<!-- Result banner (hidden until all answered) -->
+<div id="stories-result" class="stories-result" style="display:none;">
+    <h2>🎉 All scenarios complete!</h2>
+    <p>You earned <strong id="final-points">0</strong> points out of <strong>{{ stories|length }}</strong>.</p>
+    <div class="stories-result-actions">
+        <button class="btn btn-primary" onclick="location.reload()">Play Again</button>
+        <a href="/profile" class="btn btn-ghost">View Profile</a>
+    </div>
+</div>
+{% endblock %}

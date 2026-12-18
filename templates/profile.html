@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}My Profile{% endblock %}
+{% block content %}
+
+<div class="profile-header">
+    <div class="profile-avatar-wrap">
+        <img src="{{ current_user.avatar_url }}"
+             alt="{{ current_user.username }}"
+             class="profile-avatar"
+             onerror="this.onerror=null; this.src='/static/uploads/default.svg';">
+    </div>
+
+    <div class="profile-info">
+        <h1>👤 {{ current_user.username }}</h1>
+        <p class="auth-sub" style="text-align:left; margin-bottom:1rem;">
+             •
+            Joined {{ current_user.created_at.strftime('%b %d, %Y') }}
+        </p>
+    </div>
+</div>
+
+<h2>Your Activity History</h2>
+{% if scores %}
+    <table class="scores-table">
+        <thead>
+            <tr><th>Activity</th><th>Score</th><th>Percent</th><th>Date</th></tr>
+        </thead>
+        <tbody>
+            {% for s in scores %}
+            <tr>
+                <td>
+                    {% if s.activity == "quiz" %}📝 Quiz
+                    {% elif s.activity == "myth_fact" %}💡 Myth vs Fact
+                    {% elif s.activity == "stories" %}🎭 Stories
+                    {% else %}{{ s.activity }}
+                    {% endif %}
+                </td>
+                <td>{{ s.score }} / {{ s.total }}</td>
+                <td>
+                    <span class="badge {% if s.percent >= 80 %}good{% elif s.percent >= 50 %}ok{% else %}low{% endif %}">
+                        {{ s.percent }}%
+                    </span>
+                </td>
+                <td>{{ s.created_at.strftime('%b %d, %Y • %H:%M') }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+{% else %}
+    <p>You haven't completed any activities yet. Try the
+        <a href="/quiz" style="color:var(--teal);">Quiz</a>,
+        <a href="/myth-fact" style="color:var(--teal);">Myth vs Fact</a>, or
+        <a href="/stories" style="color:var(--teal);">Stories</a>!
+    </p>
+{% endif %}
+
+{% endblock %}

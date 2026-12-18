@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+
+<section class="hero-split">
+    <div class="hero-text">
+        <span class="eyebrow">GENDER &amp; DEVELOPMENT EDUCATIONAL PLATFORM</span>
+
+        <h1 class="hero-title">
+            Building understanding,<br>
+            equity, and dignity<br>
+            for all genders.
+        </h1>
+
+        <p class="hero-sub">
+            Explore interactive modules, test your knowledge with scenario
+            simulations, and deconstruct harmful stereotypes through verified
+            psychological and anthropological insights.
+        </p>
+
+        <div class="hero-actions">
+            <a href="/quiz" class="btn btn-primary">
+                Take the GAD Quiz <span class="arrow">→</span>
+            </a>
+            <a href="/learn" class="btn btn-ghost">
+                Explore Concepts
+            </a>
+        </div>
+    </div>
+
+    <div class="hero-image">
+        <img src="{{ url_for('static', filename='images/hero.png') }}"
+             alt="Illustration of diverse people learning together"
+             onerror="this.onerror=null; this.src='https://placehold.co/800x700/e6f9f5/14a098?text=Hero+Illustration';">
+    </div>
+</section>
+
+<section class="topics-strip">
+    <div class="topic-card">
+        <div class="topic-icon">📚</div>
+        <h3>Learn About Gender</h3>
+        <p>Understand identity, expression, and orientation.</p>
+        <a href="/learn">Explore →</a>
+    </div>
+    <div class="topic-card">
+        <div class="topic-icon">🌍</div>
+        <h3>Roles in Society</h3>
+        <p>How family, school, and media shape expectations.</p>
+        <a href="/roles">Explore →</a>
+    </div>
+    <div class="topic-card">
+        <div class="topic-icon">⚖️</div>
+        <h3>Gender Issues</h3>
+        <p>Discrimination, stereotyping, and representation.</p>
+        <a href="/issues">Explore →</a>
+    </div>
+    <div class="topic-card">
+        <div class="topic-icon">🎭</div>
+        <h3>Stories &amp; Experiences</h3>
+        {% if current_user.is_authenticated %}
+            <p>Real-life scenarios with guided responses.</p>
+            <a href="/stories">Explore →</a>
+        {% else %}
+            <p>Real-life scenarios with guided responses.</p>
+            <a href="/login?next=/stories" class="locked-link">
+                🔒 Login to unlock →
+            </a>
+        {% endif %}
+    </div>
+</section>
+
+<section class="cta-banner">
+    <h2>Equality begins with understanding.</h2>
+    <p>Every person deserves to be treated with dignity — regardless of gender.</p>
+    <a href="/register" class="btn btn-primary">Join <em>EqualEdu</em></a>
+</section>
+
+{% endblock %}

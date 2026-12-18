@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Register{% endblock %}
+{% block content %}
+<div class="auth-card">
+    <img src="{{ url_for('static', filename='images/logo.png') }}"
+         alt="GenderAware logo"
+         class="auth-logo"
+         onerror="this.style.display='none'">
+
+    <h1>Create Account</h1>
+    <p class="auth-sub">Join GenderAware to unlock quizzes and activities.</p>
+
+    {% if request.args.get('next') %}
+    <div class="login-hint">
+        🔒 Sign up to save your progress. You'll be redirected to
+        <strong>{{ request.args.get('next') }}</strong> after registering.
+    </div>
+    {% endif %}
+
+    <form method="POST" class="auth-form">
+        <label>Username
+            <input type="text" name="username" required minlength="3" autofocus>
+        </label>
+        <label>Email
+            <input type="email" name="email" required>
+        </label>
+        <label>Password
+            <input type="password" name="password" required minlength="6">
+        </label>
+        <label>Confirm Password
+            <input type="password" name="confirm" required minlength="6">
+        </label>
+        <button type="submit" class="btn btn-primary full">Register</button>
+    </form>
+
+    <p class="auth-switch">
+        Already have an account? <a href="/login">Login here</a>
+    </p>
+</div>
+{% endblock %}
